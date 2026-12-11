@@ -15,6 +15,9 @@ pub(crate) struct MtuDiscovery {
     state: Option<EnabledMtuDiscovery>,
     /// The state of the black hole detector
     black_hole_detector: BlackHoleDetector,
+    /// The black hole detector used instead, if
+    /// [`MtuDiscoveryConfig::size_selective_black_holes`] is set
+    size_selective: Option<SizeSelectiveDetector>,
 }
 
 impl MtuDiscovery {
@@ -29,11 +32,15 @@ impl MtuDiscovery {
             "initial_max_udp_payload_size must be at least {min_mtu}"
         );
 
+        let size_selective = config
+            .size_selective_black_holes
+            .then(|| SizeSelectiveDetector::new(min_mtu));
         let mut mtud = Self::with_state(
             initial_plpmtu,
             min_mtu,
             Some(EnabledMtuDiscovery::new(config)),
         );
+        mtud.size_selective = size_selective;
 
         // We might be migrating an existing connection to a new path, in which case the transport
         // parameters have already been transmitted, and we already know the value of
@@ -55,6 +62,7 @@ impl MtuDiscovery {
             current_mtu,
             state,
             black_hole_detector: BlackHoleDetector::new(min_mtu),
+            size_selective: None,
         }
     }
 
@@ -109,10 +117,16 @@ impl MtuDiscovery {
             self.current_mtu = new_mtu;
             trace!(current_mtu = self.current_mtu, "new MTU detected");
 
-            self.black_hole_detector.on_probe_acked(pn, len);
+            match &mut self.size_selective {
+                Some(detector) => detector.on_acked(pn, len),
+                None => self.black_hole_detector.on_probe_acked(pn, len),
+            }
             true
         } else {
-            self.black_hole_detector.on_non_probe_acked(pn, len);
+            match &mut self.size_selective {
+                Some(detector) => detector.on_acked(pn, len),
+                None => self.black_hole_detector.on_non_probe_acked(pn, len),
+            }
             false
         }
     }
@@ -141,7 +155,10 @@ impl MtuDiscovery {
     /// to ensure the last loss burst is properly processed and to trigger black hole recovery
     /// logic if necessary.
     pub(crate) fn on_non_probe_lost(&mut self, pn: u64, len: u16) {
-        self.black_hole_detector.on_non_probe_lost(pn, len);
+        match &mut self.size_selective {
+            Some(detector) => detector.on_lost(pn, len),
+            None => self.black_hole_detector.on_non_probe_lost(pn, len),
+        }
     }
 
     /// Returns true if a black hole was detected
@@ -149,7 +166,11 @@ impl MtuDiscovery {
     /// Calling this function will close the previous loss burst. If a black hole is detected, the
     /// current MTU will be reset to `min_mtu`.
     pub(crate) fn black_hole_detected(&mut self, now: Instant) -> bool {
-        if !self.black_hole_detector.black_hole_detected() {
+        let detected = match &mut self.size_selective {
+            Some(detector) => detector.black_hole_detected(),
+            None => self.black_hole_detector.black_hole_detected(),
+        };
+        if !detected {
             return false;
         }
 
@@ -519,6 +540,132 @@ impl BlackHoleDetector {
 struct LossBurst {
     smallest_packet_size: u16,
 }
+
+/// Judges loss to be an MTU black hole only when it is size-selective
+///
+/// When a path's MTU falls, every packet larger than the new MTU is lost while smaller ones still
+/// arrive. Random loss takes packets of every size, and an outage takes all of them. A loss burst
+/// (consecutive lost packets, as for [`BlackHoleDetector`]) is evidence of a black hole only while
+///
+/// - all its packets are larger than the base size (`min_mtu`),
+/// - no packet sent after it and at least as large as its smallest has been acknowledged, and
+/// - a packet sent after it and no larger than the base size has been acknowledged.
+///
+/// More than [`BLACK_HOLE_THRESHOLD`] bursts that are evidence at the same time declare a black
+/// hole. [`BlackHoleDetector`] remembers one acknowledged size, the largest, so a delivery a few
+/// bytes smaller than an earlier one clears nothing; packet sizes on a busy path vary that much
+/// with the packet number's length and the frames sharing a packet, and random loss then reads as
+/// a black hole. This detector keeps the newest acknowledgement at each size instead.
+#[derive(Clone, Debug)]
+struct SizeSelectiveDetector {
+    /// The base size: bursts containing a packet no larger than this are never evidence
+    min_mtu: u16,
+    /// Loss bursts that no later delivery has cleared, oldest first
+    bursts: Vec<LossRun>,
+    /// Loss burst currently being aggregated, if any
+    current: Option<LossRun>,
+    /// Acknowledged packets larger than the base size, as (size, packet number) by ascending size
+    ///
+    /// Each is the newest acknowledged packet at least that large, so packet numbers descend.
+    delivered: Vec<(u16, u64)>,
+    /// The newest acknowledged packet no larger than the base size
+    base_delivered: Option<u64>,
+}
+
+impl SizeSelectiveDetector {
+    fn new(min_mtu: u16) -> Self {
+        Self {
+            min_mtu,
+            bursts: Vec::new(),
+            current: None,
+            delivered: Vec::new(),
+            base_delivered: None,
+        }
+    }
+
+    fn on_acked(&mut self, pn: u64, len: u16) {
+        if len <= self.min_mtu {
+            self.base_delivered = Some(self.base_delivered.map_or(pn, |at| at.max(pn)));
+            return;
+        }
+        if self
+            .delivered
+            .iter()
+            .any(|&(size, at)| size >= len && at >= pn)
+        {
+            return;
+        }
+        self.delivered.retain(|&(size, at)| size > len || at > pn);
+        let index = self.delivered.partition_point(|&(size, _)| size < len);
+        self.delivered.insert(index, (len, pn));
+        if self.delivered.len() > MAX_TRACKED {
+            // The largest size is also the oldest acknowledgement.
+            self.delivered.pop();
+        }
+    }
+
+    fn on_lost(&mut self, pn: u64, len: u16) {
+        match &mut self.current {
+            Some(run) if pn == run.last + 1 => {
+                run.last = pn;
+                run.smallest = run.smallest.min(len);
+            }
+            _ => {
+                self.finish_burst();
+                self.current = Some(LossRun {
+                    last: pn,
+                    smallest: len,
+                });
+            }
+        }
+    }
+
+    fn finish_burst(&mut self) {
+        let Some(run) = self.current.take() else {
+            return;
+        };
+        if run.smallest <= self.min_mtu {
+            return;
+        }
+        if self.bursts.len() >= MAX_TRACKED {
+            self.bursts.remove(0);
+        }
+        self.bursts.push(run);
+    }
+
+    fn black_hole_detected(&mut self) -> bool {
+        self.finish_burst();
+        // A delivery that clears a burst stays newer than it, so the burst can be forgotten.
+        let delivered = &self.delivered;
+        self.bursts.retain(|run| {
+            delivered
+                .iter()
+                .find(|&&(size, _)| size >= run.smallest)
+                .is_none_or(|&(_, at)| at <= run.last)
+        });
+        let evidence = match self.base_delivered {
+            Some(base) => self.bursts.iter().filter(|run| run.last < base).count(),
+            None => 0,
+        };
+        if evidence <= BLACK_HOLE_THRESHOLD {
+            return false;
+        }
+        self.bursts.clear();
+        true
+    }
+}
+
+/// A run of consecutive lost packets
+#[derive(Copy, Clone, Debug)]
+struct LossRun {
+    /// The packet number of the newest packet in the run
+    last: u64,
+    /// The size of the smallest packet in the run
+    smallest: u16,
+}
+
+/// How many loss bursts and acknowledged sizes a [`SizeSelectiveDetector`] keeps
+const MAX_TRACKED: usize = 16;
 
 #[derive(Copy, Clone, Debug)]
 struct CurrentLossBurst {
@@ -1005,6 +1152,162 @@ mod tests {
             bhd.black_hole_detected(),
             "full-size losses following the last full-size delivery are suspicious"
         );
+    }
+
+    /// Random loss on a busy path whose packets vary by a few bytes, as seen on a 50 ms path
+    /// with 0.5% loss: one 1442-byte packet was acknowledged, then 1430-byte ones are, while
+    /// single 1430-byte packets among them are lost, several revealed by one ACK. Each ACK is
+    /// processed before the losses it reveals, as `Connection::on_ack_received` does.
+    fn random_loss(on_acked: &mut dyn FnMut(u64, u16), on_lost: &mut dyn FnMut(u64, u16)) {
+        on_acked(10, 1442);
+        on_acked(11, 100);
+        for ack in 0..20u64 {
+            let first = 20 + ack * 50;
+            for pn in first..first + 50 {
+                if pn % 12 != 0 {
+                    on_acked(pn, 1430);
+                }
+            }
+            for pn in (first..first + 50).filter(|pn| pn % 12 == 0) {
+                on_lost(pn, 1430);
+            }
+        }
+    }
+
+    #[test]
+    fn size_selective_ignores_random_loss() {
+        let bhd = core::cell::RefCell::new(BlackHoleDetector::new(1200));
+        let mut detected = false;
+        random_loss(
+            &mut |pn, len| bhd.borrow_mut().on_non_probe_acked(pn, len),
+            &mut |pn, len| {
+                let mut bhd = bhd.borrow_mut();
+                bhd.on_non_probe_lost(pn, len);
+                detected |= bhd.black_hole_detected();
+            },
+        );
+        assert!(detected, "the default detector takes this for a black hole");
+
+        let ssd = core::cell::RefCell::new(SizeSelectiveDetector::new(1200));
+        random_loss(
+            &mut |pn, len| ssd.borrow_mut().on_acked(pn, len),
+            &mut |pn, len| {
+                let mut ssd = ssd.borrow_mut();
+                ssd.on_lost(pn, len);
+                assert!(!ssd.black_hole_detected(), "loss of {pn}");
+            },
+        );
+    }
+
+    #[test]
+    fn size_selective_detects_black_hole() {
+        let mut ssd = SizeSelectiveDetector::new(1200);
+        ssd.on_acked(0, 1400);
+        // Every 1400-byte packet is lost while small ones between them arrive.
+        for i in 1..=(BLACK_HOLE_THRESHOLD as u64 + 1) {
+            ssd.on_acked(i * 2 + 1, 100);
+        }
+        for i in 1..=(BLACK_HOLE_THRESHOLD as u64 + 1) {
+            ssd.on_lost(i * 2, 1400);
+        }
+        assert!(ssd.black_hole_detected());
+    }
+
+    #[test]
+    fn size_selective_needs_base_size_delivery() {
+        let mut ssd = SizeSelectiveDetector::new(1200);
+        ssd.on_acked(0, 1400);
+        // Large packets are lost and only medium ones after them arrive: no evidence that
+        // base-size packets still do.
+        for i in 1..=(BLACK_HOLE_THRESHOLD as u64 + 1) {
+            ssd.on_acked(i * 2 + 1, 1300);
+            ssd.on_lost(i * 2, 1400);
+        }
+        assert!(!ssd.black_hole_detected());
+        // A base-size packet sent after them arrives: now they are.
+        ssd.on_acked(20, 1200);
+        assert!(ssd.black_hole_detected());
+    }
+
+    #[test]
+    fn size_selective_ignores_outage() {
+        let mut ssd = SizeSelectiveDetector::new(1200);
+        ssd.on_acked(0, 100);
+        // Everything is lost, small packets as well: those bursts are no evidence.
+        for i in 1..=(BLACK_HOLE_THRESHOLD as u64 + 1) {
+            ssd.on_lost(i * 3, 1400);
+            ssd.on_lost(i * 3 + 1, 100);
+        }
+        assert!(!ssd.black_hole_detected());
+        // Nor is loss of large packets before the last base-size delivery.
+        for i in 1..=(BLACK_HOLE_THRESHOLD as u64 + 1) {
+            ssd.on_lost(100 + i * 2, 1400);
+        }
+        assert!(!ssd.black_hole_detected());
+    }
+
+    #[test]
+    fn size_selective_later_delivery_clears_bursts() {
+        let mut ssd = SizeSelectiveDetector::new(1200);
+        for i in 1..=(BLACK_HOLE_THRESHOLD as u64 + 1) {
+            ssd.on_lost(i * 2, 1400);
+        }
+        // A larger packet sent after them arrives, then a base-size one.
+        ssd.on_acked(20, 1401);
+        ssd.on_acked(21, 100);
+        assert!(!ssd.black_hole_detected());
+        // A delivery that is smaller than the lost packets does not clear them.
+        for i in 1..=(BLACK_HOLE_THRESHOLD as u64 + 1) {
+            ssd.on_lost(20 + i * 2, 1400);
+        }
+        ssd.on_acked(40, 1399);
+        ssd.on_acked(41, 100);
+        assert!(ssd.black_hole_detected());
+    }
+
+    #[test]
+    fn size_selective_keeps_newest_delivery_per_size() {
+        let mut ssd = SizeSelectiveDetector::new(1200);
+        ssd.on_acked(1, 1442);
+        ssd.on_acked(2, 1430);
+        ssd.on_acked(3, 1435);
+        ssd.on_acked(4, 1300);
+        assert_eq!(ssd.delivered, [(1300, 4), (1435, 3), (1442, 1)]);
+        ssd.on_acked(5, 1442);
+        assert_eq!(ssd.delivered, [(1442, 5)]);
+        // An older acknowledgement changes nothing.
+        ssd.on_acked(4, 1400);
+        assert_eq!(ssd.delivered, [(1442, 5)]);
+    }
+
+    #[test]
+    fn mtu_discovery_size_selective_keeps_mtu_on_random_loss() {
+        let mut config = MtuDiscoveryConfig::default();
+        config.size_selective_black_holes(true);
+        let mtud = core::cell::RefCell::new(MtuDiscovery::new(1_452, 1_200, None, config));
+        let now = Instant::now();
+        random_loss(
+            &mut |pn, len| {
+                mtud.borrow_mut().on_acked(SpaceKind::Data, pn, len);
+            },
+            &mut |pn, len| {
+                let mut mtud = mtud.borrow_mut();
+                mtud.on_non_probe_lost(pn, len);
+                assert!(!mtud.black_hole_detected(now));
+            },
+        );
+        let mut mtud = mtud.into_inner();
+        assert_eq!(mtud.current_mtu(), 1_452);
+
+        // A real black hole still lowers it.
+        for i in 0..=(BLACK_HOLE_THRESHOLD as u64) {
+            mtud.on_acked(SpaceKind::Data, 2_001 + i * 2, 100);
+        }
+        for i in 0..=(BLACK_HOLE_THRESHOLD as u64) {
+            mtud.on_non_probe_lost(2_000 + i * 2, 1_430);
+        }
+        assert!(mtud.black_hole_detected(now));
+        assert_eq!(mtud.current_mtu(), 1_200);
     }
 
     // Acknowledgment of a packet marks prior loss bursts with the same packet size as

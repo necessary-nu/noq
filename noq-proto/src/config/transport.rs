@@ -859,7 +859,9 @@ impl Default for AckFrequencyConfig {
 /// If, at some point, the network path no longer accepts packets of the detected size, packet loss
 /// will eventually trigger black hole detection and reset the detected MTU to 1200. In that case,
 /// MTU discovery will be triggered after [`MtuDiscoveryConfig::black_hole_cooldown`] (ignoring the
-/// timer that was set based on [`MtuDiscoveryConfig::interval`]).
+/// timer that was set based on [`MtuDiscoveryConfig::interval`]). On paths with random loss,
+/// [`MtuDiscoveryConfig::size_selective_black_holes`] keeps loss that is not size-selective from
+/// triggering it.
 ///
 /// # Interaction between peers
 ///
@@ -872,6 +874,7 @@ pub struct MtuDiscoveryConfig {
     pub(crate) upper_bound: u16,
     pub(crate) minimum_change: u16,
     pub(crate) black_hole_cooldown: Duration,
+    pub(crate) size_selective_black_holes: bool,
 }
 
 impl MtuDiscoveryConfig {
@@ -913,6 +916,24 @@ impl MtuDiscoveryConfig {
         self.minimum_change = value;
         self
     }
+
+    /// Specifies whether only size-selective loss counts as a black hole. Defaults to `false`.
+    ///
+    /// By default, four bursts of lost packets that are each larger than the largest packet
+    /// acknowledged since declare a black hole. That size is a single number, so a delivery a few
+    /// bytes smaller than an earlier one does not count against a burst; on a busy path with
+    /// random loss, where packet sizes vary that much, a black hole is then declared by chance
+    /// and the MTU stays at 1200 bytes for [`black_hole_cooldown`](Self::black_hole_cooldown).
+    ///
+    /// When `true`, a burst counts only while no packet sent after it and at least as large as
+    /// its smallest has been acknowledged, and a packet sent after it and no larger than the
+    /// base size (1200 bytes, or [`TransportConfig::min_mtu`]) has been: the large packets are
+    /// lost while base-size ones sent around them arrive. Random loss, which later deliveries of
+    /// the same size contradict, and outages, in which nothing arrives, then leave the MTU alone.
+    pub fn size_selective_black_holes(&mut self, value: bool) -> &mut Self {
+        self.size_selective_black_holes = value;
+        self
+    }
 }
 
 impl Default for MtuDiscoveryConfig {
@@ -922,6 +943,7 @@ impl Default for MtuDiscoveryConfig {
             upper_bound: 1452,
             black_hole_cooldown: Duration::from_secs(60),
             minimum_change: 20,
+            size_selective_black_holes: false,
         }
     }
 }

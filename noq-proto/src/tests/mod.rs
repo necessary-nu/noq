@@ -3398,6 +3398,44 @@ fn blackhole_after_mtu_change_repairs_itself() {
     assert_eq!(client_path_stats.black_holes_detected, 1);
 }
 
+/// A black hole is still found when only size-selective loss counts: the large packets are lost
+/// while small ones around them arrive.
+#[test]
+fn size_selective_blackhole_repairs_itself() {
+    let _guard = subscribe();
+    let mut mtud = crate::MtuDiscoveryConfig::default();
+    mtud.size_selective_black_holes(true);
+    let mut transport = TransportConfig::default();
+    transport.mtu_discovery_config(Some(mtud));
+    let transport = Arc::new(transport);
+    let mut server_config = server_config();
+    server_config.transport_config(transport.clone());
+    let mut client_config = client_config();
+    client_config.transport_config(transport);
+    let mut pair = Pair::new(Default::default(), server_config);
+    pair.mtu = 1500;
+    let (client_ch, server_ch) = pair.connect_with(client_config);
+    pair.drive();
+    assert_eq!(pair.client_conn_mut(client_ch).path_mtu(PathId::ZERO), 1452);
+
+    pair.mtu = 1200;
+    let payload = vec![42; 1300];
+    let s = pair.client_streams(client_ch).open(Dir::Uni).unwrap();
+    pair.client_send(client_ch, s).write(&payload).unwrap();
+    assert!(
+        !pair.drive_bounded(100),
+        "Connections never reached an idle state"
+    );
+
+    let recv = pair.server_recv(server_ch, s);
+    assert_eq!(stream_chunks(recv).len(), 1300);
+    let client_path_stats = pair
+        .client_conn_mut(client_ch)
+        .path_stats(PathId::ZERO)
+        .unwrap();
+    assert_eq!(client_path_stats.black_holes_detected, 1);
+}
+
 #[test]
 fn mtud_probes_include_immediate_ack() {
     let _guard = subscribe();
