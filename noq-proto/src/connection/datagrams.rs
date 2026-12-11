@@ -6,7 +6,7 @@ use tracing::{debug, trace};
 
 use super::Connection;
 use crate::{
-    FrameStats, TransportError,
+    FrameStats, PathId, TransportError,
     connection::PacketBuilder,
     frame::{Datagram, FrameStruct},
 };
@@ -176,6 +176,8 @@ pub(super) struct DatagramState {
     pub(super) incoming: DatagramBuffer,
     pub(super) outgoing: DatagramBuffer,
     pub(super) send_blocked: bool,
+    /// The path that datagrams were last allowed to leave on
+    path: Option<PathId>,
 }
 
 impl DatagramState {
@@ -248,6 +250,24 @@ impl DatagramState {
             result
         });
         dropped_any
+    }
+
+    /// Records that datagrams may now leave on `path`
+    ///
+    /// When that is a different path from before and `drop_queued` is set, drops the outgoing
+    /// datagrams, which were buffered for the previous path, and returns how many.
+    pub(super) fn switch_path(&mut self, path: PathId, drop_queued: bool) -> usize {
+        let previous = self.path.replace(path);
+        if !drop_queued || previous.is_none_or(|previous| previous == path) {
+            return 0;
+        }
+        let dropped = self.outgoing.queue.len();
+        if dropped > 0 {
+            debug!(dropped, %path, "dropping outgoing datagrams on a switch of path");
+        }
+        self.outgoing.queue.clear();
+        self.outgoing.payload_bytes = 0;
+        dropped
     }
 
     /// Attempt to write a datagram frame into `buf`, consuming it from `self.outgoing`

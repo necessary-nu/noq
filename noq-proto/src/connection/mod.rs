@@ -6577,6 +6577,22 @@ impl Connection {
 
         // DATAGRAM
         let mut sent_datagrams = false;
+        if !scheduling_info.is_abandoned
+            && scheduling_info.can_send_data
+            && scheduling_info.status_allows_data
+            && space_id == SpaceId::Data
+        {
+            let dropped = self
+                .datagrams
+                .switch_path(path_id, self.config.drop_datagrams_on_path_switch);
+            if dropped > 0 {
+                self.partial_stats.datagrams_dropped_on_path_switch += dropped as u64;
+                if self.datagrams.send_blocked {
+                    self.events.push_back(Event::DatagramsUnblocked);
+                    self.datagrams.send_blocked = false;
+                }
+            }
+        }
         while !scheduling_info.is_abandoned
             && scheduling_info.can_send_data
             && scheduling_info.status_allows_data

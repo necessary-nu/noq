@@ -313,6 +313,13 @@ pub struct ConnectionStats {
     ///
     /// See also [`PathStats::lost_bytes`].
     pub lost_bytes: u64,
+    /// The number of buffered outgoing datagrams dropped because datagrams started leaving on
+    /// another path.
+    ///
+    /// See [`TransportConfig::drop_datagrams_on_path_switch`].
+    ///
+    /// [`TransportConfig::drop_datagrams_on_path_switch`]: crate::TransportConfig::drop_datagrams_on_path_switch
+    pub datagrams_dropped_on_path_switch: u64,
 
     /// Number of [`super::Transmit`] produced by this connection.
     #[cfg(test)]
@@ -353,6 +360,7 @@ impl core::ops::Add<PathStats> for ConnectionStats {
             sent_bytes: self.sent_bytes + sent_bytes,
             lost_packets: self.lost_packets + lost_packets,
             lost_bytes: self.lost_bytes + lost_bytes,
+            datagrams_dropped_on_path_switch: self.datagrams_dropped_on_path_switch,
             #[cfg(test)]
             transmits_tx: self.transmits_tx,
         }
@@ -391,6 +399,7 @@ impl core::ops::AddAssign<PathStats> for ConnectionStats {
             sent_bytes,
             lost_packets,
             lost_bytes,
+            datagrams_dropped_on_path_switch: _,
             #[cfg(test)]
                 transmits_tx: _,
         } = self;

@@ -5,6 +5,7 @@ use core::{net::SocketAddr, num::NonZeroU32, time::Duration};
 use std::dbg;
 
 use assert_matches::assert_matches;
+use bytes::Bytes;
 use testresult::TestResult;
 use tracing::info;
 
@@ -1329,6 +1330,71 @@ fn path_scheduling_path_status() -> TestResult {
     assert!((stats_path0_t1.udp_tx.datagrams - stats_path0_t0.udp_tx.datagrams) == 0);
     assert!((stats_path1_t1.udp_tx.datagrams - stats_path1_t0.udp_tx.datagrams) > 0);
 
+    Ok(())
+}
+
+/// Datagrams buffered while one path carried them are dropped when datagrams start leaving on
+/// another path, if `drop_datagrams_on_path_switch` is set, and sent on the new path if not.
+#[test]
+fn datagrams_dropped_on_path_switch() -> TestResult {
+    let _guard = subscribe();
+    for drop_on_switch in [false, true] {
+        let mut builder = ConnPair::builder().enable_multipath();
+        builder
+            .client_transport_cfg
+            .drop_datagrams_on_path_switch(drop_on_switch);
+        let mut pair = builder.connect();
+        let server_addr = pair.routes.public_server_addr();
+        let second = pair.open_path(
+            Client,
+            FourTuple::from_remote(server_addr),
+            PathStatus::Backup,
+        )?;
+        pair.drive();
+
+        pair.datagrams(Client)
+            .send(Bytes::from_static(b"first"), false)?;
+        pair.drive();
+        assert_eq!(
+            pair.datagrams(Server).recv().as_deref(),
+            Some(&b"first"[..])
+        );
+
+        for _ in 0..3 {
+            pair.datagrams(Client)
+                .send(Bytes::from_static(b"queued"), false)?;
+        }
+        pair.set_path_status(Client, PathId::ZERO, PathStatus::Backup)?;
+        pair.set_path_status(Client, second, PathStatus::Available)?;
+        pair.drive();
+
+        let received = core::iter::from_fn(|| pair.datagrams(Server).recv()).count();
+        let dropped = pair.stats(Client).datagrams_dropped_on_path_switch;
+        if drop_on_switch {
+            assert_eq!((received, dropped), (0, 3));
+        } else {
+            assert_eq!((received, dropped), (3, 0));
+        }
+
+        // Datagrams sent after the switch take the new path.
+        let before = pair.path_stats(Client, second).unwrap().frame_tx.datagram;
+        pair.datagrams(Client)
+            .send(Bytes::from_static(b"after"), false)?;
+        pair.drive();
+        assert_eq!(
+            pair.datagrams(Server).recv().as_deref(),
+            Some(&b"after"[..])
+        );
+        assert_eq!(
+            pair.path_stats(Client, second).unwrap().frame_tx.datagram,
+            before + 1
+        );
+        assert_eq!(
+            pair.stats(Client).datagrams_dropped_on_path_switch,
+            dropped,
+            "nothing more is dropped once datagrams leave on the new path"
+        );
+    }
     Ok(())
 }
 

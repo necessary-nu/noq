@@ -54,6 +54,7 @@ pub struct TransportConfig {
     pub(crate) allow_spin: bool,
     pub(crate) datagram_receive_buffer_size: Option<usize>,
     pub(crate) datagram_send_buffer_size: usize,
+    pub(crate) drop_datagrams_on_path_switch: bool,
     #[cfg(test)]
     pub(crate) deterministic_packet_numbers: bool,
     #[cfg(test)]
@@ -334,6 +335,29 @@ impl TransportConfig {
         self
     }
 
+    /// Whether to drop the outgoing datagrams still buffered when datagrams start leaving on
+    /// another path
+    ///
+    /// With multipath, application data leaves on the paths whose status allows it: those that
+    /// are [`PathStatus::Available`], or any path when none of those is usable. When `true`,
+    /// datagrams that were buffered while one path carried them are dropped, rather than sent,
+    /// once the connection would send datagrams on a different path, at the moment of the switch.
+    /// An application that chose what to send for the path it knew of, for example one that must
+    /// not send some datagrams through a relay, then never has them sent on another. The number
+    /// dropped is counted in [`ConnectionStats::datagrams_dropped_on_path_switch`].
+    ///
+    /// A path is a path ID: without multipath, migrating the connection to a new address is not a
+    /// switch. With more than one path available at once, datagrams alternate between them and are
+    /// dropped at every alternation, so this suits applications that keep one path available.
+    /// Defaults to `false`.
+    ///
+    /// [`PathStatus::Available`]: crate::PathStatus::Available
+    /// [`ConnectionStats::datagrams_dropped_on_path_switch`]: crate::ConnectionStats::datagrams_dropped_on_path_switch
+    pub fn drop_datagrams_on_path_switch(&mut self, value: bool) -> &mut Self {
+        self.drop_datagrams_on_path_switch = value;
+        self
+    }
+
     /// Whether to force every packet number to be used
     ///
     /// By default, packet numbers are occasionally skipped to ensure peers aren't ACKing packets
@@ -609,6 +633,7 @@ impl Default for TransportConfig {
             allow_spin: true,
             datagram_receive_buffer_size: Some(STREAM_RWND as usize),
             datagram_send_buffer_size: 1024 * 1024,
+            drop_datagrams_on_path_switch: false,
             #[cfg(test)]
             deterministic_packet_numbers: false,
             #[cfg(test)]
@@ -660,6 +685,7 @@ impl fmt::Debug for TransportConfig {
             allow_spin,
             datagram_receive_buffer_size,
             datagram_send_buffer_size,
+            drop_datagrams_on_path_switch,
             #[cfg(test)]
                 deterministic_packet_numbers: _,
             #[cfg(test)]
@@ -705,6 +731,10 @@ impl fmt::Debug for TransportConfig {
             .field("allow_spin", allow_spin)
             .field("datagram_receive_buffer_size", datagram_receive_buffer_size)
             .field("datagram_send_buffer_size", datagram_send_buffer_size)
+            .field(
+                "drop_datagrams_on_path_switch",
+                drop_datagrams_on_path_switch,
+            )
             // congestion_controller_factory not debug
             .field("enable_segmentation_offload", enable_segmentation_offload)
             .field("address_discovery_role", address_discovery_role)
