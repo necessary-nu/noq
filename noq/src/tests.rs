@@ -928,6 +928,105 @@ async fn two_datagram_readers() {
     assert!(*a == *b"two" || *b == *b"two");
 }
 
+/// A congestion window of a fixed number of bytes, so that a test controls how many datagrams
+/// one transmit may carry.
+#[derive(Debug, Clone)]
+struct FixedWindow(u64);
+
+impl crate::congestion::Controller for FixedWindow {
+    fn on_congestion_event(
+        &mut self,
+        _now: Instant,
+        _sent: Instant,
+        _is_persistent_congestion: bool,
+        _is_ecn: bool,
+        _lost_bytes: u64,
+        _largest_lost: u64,
+    ) {
+    }
+
+    fn on_mtu_update(&mut self, _new_mtu: u16) {}
+
+    fn window(&self) -> u64 {
+        self.0
+    }
+
+    fn metrics(&self) -> crate::congestion::ControllerMetrics {
+        let mut metrics = crate::congestion::ControllerMetrics::default();
+        metrics.congestion_window = self.0;
+        // Fast enough that pacing never splits a window.
+        metrics.pacing_rate = Some(u64::MAX / 2);
+        metrics
+    }
+
+    fn clone_box(&self) -> Box<dyn crate::congestion::Controller> {
+        Box::new(self.clone())
+    }
+
+    fn initial_window(&self) -> u64 {
+        self.0
+    }
+
+    fn into_any(self: Box<Self>) -> Box<dyn std::any::Any> {
+        self
+    }
+}
+
+impl crate::congestion::ControllerFactory for FixedWindow {
+    fn build(
+        self: Arc<Self>,
+        _now: Instant,
+        _current_mtu: u16,
+    ) -> Box<dyn crate::congestion::Controller> {
+        Box::new((*self).clone())
+    }
+}
+
+/// Nine 8972-byte datagrams are more than one UDP send carries: sent as one GSO batch the
+/// kernel would refuse them all. Transmits stay within a send, so all of them arrive.
+#[tokio::test]
+async fn jumbo_datagrams_fit_one_udp_send() -> TestResult {
+    let _guard = subscribe();
+    const PAYLOAD: u16 = 8972;
+    const COUNT: usize = 200;
+    let mut factory = EndpointFactory::new();
+    factory.endpoint_config.max_udp_payload_size(PAYLOAD)?;
+    let mut transport = TransportConfig::default();
+    transport
+        .initial_mtu(PAYLOAD)
+        .mtu_discovery_config(None)
+        .enable_segmentation_offload(true)
+        .datagram_send_buffer_size(4 << 20)
+        .datagram_receive_buffer_size(Some(4 << 20))
+        .congestion_controller_factory(Arc::new(FixedWindow(9 * u64::from(PAYLOAD))));
+    let endpoint = factory.endpoint_with_config("ep", transport);
+
+    let (client, server) = tokio::join!(
+        endpoint.connect(endpoint.local_addr()?, "localhost")?,
+        async { endpoint.accept().await.unwrap().await }
+    );
+    let (client, server) = (client?, server?);
+    let size = client.max_datagram_size().expect("datagrams are enabled");
+    assert!(size > 8900, "datagrams of {size} bytes");
+
+    for _ in 0..COUNT {
+        client.send_datagram(Bytes::from(vec![0; size]))?;
+    }
+    let mut received = 0;
+    while received < COUNT {
+        match tokio::time::timeout(Duration::from_secs(5), server.read_datagram()).await {
+            Ok(datagram) => {
+                assert_eq!(datagram?.len(), size);
+                received += 1;
+            }
+            Err(_) => break,
+        }
+    }
+    assert_eq!(received, COUNT);
+    assert_eq!(client.stats().lost_packets, 0);
+    Ok(())
+}
+
 #[tokio::test]
 async fn multiple_conns_with_zero_length_cids() {
     let _guard = subscribe();

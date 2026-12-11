@@ -2046,12 +2046,15 @@ pub enum SendDatagramError {
 /// The maximum amount of datagrams which will be produced in a single `drive_transmit` call
 ///
 /// This limits the amount of CPU resources consumed by datagram generation,
-/// and allows other tasks (like receiving ACKs) to run in between.
-const MAX_TRANSMIT_DATAGRAMS: usize = 20;
+/// and allows other tasks (like receiving ACKs) to run in between. It is two full transmits of
+/// [`MAX_TRANSMIT_SEGMENTS`].
+const MAX_TRANSMIT_DATAGRAMS: usize = 128;
 
 /// The maximum amount of datagrams that are sent in a single transmit
 ///
-/// This can be lower than the maximum platform capabilities, to avoid excessive
-/// memory allocations when calling `poll_transmit()`. Benchmarks have shown
-/// that numbers around 10 are a good compromise.
-const MAX_TRANSMIT_SEGMENTS: NonZeroUsize = NonZeroUsize::new(10).expect("known");
+/// This is as many segments as noq-udp lets one Linux GSO send carry, so that a transmit of
+/// 1500-byte-path datagrams fills a send up to the 64 KiB it can hold; noq-proto caps a transmit
+/// at that size whatever the MTU. The socket's own limit
+/// ([`UdpSender::max_transmit_segments`]) still applies, and is lower on platforms that segment
+/// less.
+const MAX_TRANSMIT_SEGMENTS: NonZeroUsize = NonZeroUsize::new(64).expect("known");

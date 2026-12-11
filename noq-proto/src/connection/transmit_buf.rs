@@ -59,14 +59,23 @@ pub(super) struct TransmitBuf<'a> {
     segment_size: usize,
 }
 
+/// The most UDP payload one send may carry
+///
+/// An IPv4 packet holds at most 65535 bytes, 28 of them IPv4 and UDP headers. Linux refuses a
+/// segmented send that carries more with `EMSGSIZE`, which drops every datagram in it.
+const MAX_UDP_SEND_PAYLOAD: usize = 65_535 - 20 - 8;
+
 impl<'a> TransmitBuf<'a> {
+    /// Starts a batch of at most `max_datagrams` datagrams of up to `mtu` bytes, and never more
+    /// than fit in one UDP send ([`MAX_UDP_SEND_PAYLOAD`]).
     pub(super) fn new(buf: &'a mut Vec<u8>, max_datagrams: NonZeroUsize, mtu: usize) -> Self {
         buf.clear();
+        let fit = NonZeroUsize::new(MAX_UDP_SEND_PAYLOAD / mtu.max(1)).unwrap_or(NonZeroUsize::MIN);
         Self {
             buf,
             datagram_start: 0,
             buf_capacity: 0,
-            max_datagrams,
+            max_datagrams: max_datagrams.min(fit),
             num_datagrams: 0,
             segment_size: mtu,
         }
@@ -261,6 +270,23 @@ mod tests {
 
         assert_eq!(transmit.segment_size(), 1500);
         assert_eq!(transmit.datagram_remaining_mut(), 0);
+        assert_eq!(transmit.max_datagrams(), MAX_DATAGRAMS);
+    }
+
+    #[test]
+    fn batch_fits_one_udp_send() {
+        let mut buf = Vec::new();
+        let many = NonZeroUsize::new(64).unwrap();
+        for (mtu, expected) in [(1452, 45), (8972, 7), (1200, 54)] {
+            let transmit = TransmitBuf::new(&mut buf, many, mtu);
+            assert_eq!(transmit.max_datagrams().get(), expected, "mtu {mtu}");
+            assert!(expected * mtu <= MAX_UDP_SEND_PAYLOAD);
+        }
+        // A datagram larger than a send can carry is still sent, alone.
+        let transmit = TransmitBuf::new(&mut buf, many, 65_527);
+        assert_eq!(transmit.max_datagrams(), NonZeroUsize::MIN);
+        // A limit below what fits is kept.
+        let transmit = TransmitBuf::new(&mut buf, MAX_DATAGRAMS, 1452);
         assert_eq!(transmit.max_datagrams(), MAX_DATAGRAMS);
     }
 }
