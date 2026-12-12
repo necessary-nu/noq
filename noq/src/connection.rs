@@ -418,7 +418,9 @@ impl Connection {
     /// If `network_path` has no local IP set, then this will open a new path
     /// if no path exists for this remote address, independent of the existing
     /// path's local IP. If a local IP is set, it will match against the full
-    /// four-tuple of existing paths.
+    /// four-tuple of existing paths, and against any existing path to the same
+    /// remote whose local IP is not known, as after a network change: that path
+    /// sends from wherever the OS sends to the remote.
     ///
     /// Otherwise behaves exactly as [`open_path`].
     ///

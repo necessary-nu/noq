@@ -556,9 +556,18 @@ impl Connection {
     /// should it not be known yet. We assume that if we already have a path to
     /// the remote, the OS is likely to use the same interface to talk to said remote.
     ///
+    /// For the same reason an existing path whose local IP is not known, as after
+    /// [`handle_network_change`] cleared it, matches any `network_path` to its remote: it
+    /// sends from wherever the OS sends to that remote, and learns that local IP again
+    /// from the next packet it receives. A NAT traversal round just after a network change
+    /// gets its response on exactly that network path, and would otherwise open a second
+    /// path beside the existing one, with the same four-tuple once that path learns its
+    /// local IP again.
+    ///
     /// See also [`open_path`].
     ///
     /// [`open_path`]: Connection::open_path
+    /// [`handle_network_change`]: Connection::handle_network_change
     pub fn open_path_ensure(
         &mut self,
         network_path: FourTuple,
@@ -566,7 +575,9 @@ impl Connection {
         now: Instant,
     ) -> Result<(PathId, bool), PathError> {
         let existing_open_path = self.paths.iter().find(|(id, path)| {
-            network_path.is_probably_same_path(&path.data.network_path)
+            let existing = &path.data.network_path;
+            (network_path.is_probably_same_path(existing)
+                || existing.is_probably_same_path(&network_path))
                 && !self.abandoned_paths.contains(id)
         });
         match existing_open_path {

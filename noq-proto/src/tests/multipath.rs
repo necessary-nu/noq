@@ -2206,6 +2206,49 @@ fn nat_traversal_revalidates_existing_path() -> TestResult {
     Ok(())
 }
 
+/// A NAT traversal round just after a network change reaches the remote of the path that
+/// carries the connection. The change cleared that path's local IP, but the round's probes
+/// leave from wherever the OS sends to that remote, as the path's packets do, so the response
+/// arrives on that path's network path: the round opens no second path beside it.
+#[test]
+fn nat_traversal_after_network_change_reuses_path() -> TestResult {
+    let _guard = subscribe();
+    let mut pair = ConnPair::builder()
+        .enable_multipath()
+        .enable_nat_traversal()
+        .connect();
+
+    let server_addr = pair.routes.as_basic().server_addr;
+    let client_addr = pair.routes.as_basic().client_addr;
+    pair.add_nat_traversal_address(Server, server_addr)?;
+    pair.add_nat_traversal_address(Client, client_addr)?;
+    pair.drive();
+    assert_eq!(
+        pair.network_path(Client, PathId::ZERO)?.local_ip(),
+        Some(client_addr.ip())
+    );
+
+    #[derive(Debug)]
+    struct Recoverable;
+    impl NetworkChangeHint for Recoverable {
+        fn is_path_recoverable(&self, _path_id: PathId, _network_path: FourTuple) -> bool {
+            true
+        }
+    }
+    pair.handle_network_change(Client, Some(&Recoverable));
+    assert_eq!(pair.network_path(Client, PathId::ZERO)?.local_ip(), None);
+
+    pair.initiate_nat_traversal_round(Client)?;
+    pair.drive();
+
+    assert_eq!(pair.paths(Client), [PathId::ZERO]);
+    assert_eq!(
+        pair.network_path(Client, PathId::ZERO)?.local_ip(),
+        Some(client_addr.ip())
+    );
+    Ok(())
+}
+
 /// After a silent gap, PTO backs off exponentially and can reach minutes.
 /// The 2s PTO cap ensures recovery happens promptly once connectivity returns.
 #[test]
